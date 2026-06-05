@@ -12,6 +12,7 @@ Objective: Implement multiple MAB strategies and perform comparative analysis
 ================================================================================
 """
 
+import random
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -44,6 +45,7 @@ class MABEnvironment:
         self.group_id = group_id
         
         # Set seeds for reproducibility
+        random.seed(group_id)
         np.random.seed(group_id)
         
         # Calculate number of medicines based on group ID
@@ -172,13 +174,15 @@ class BanditStrategy:
         
         # Track statistics for each medicine
         self.arm_counts = np.zeros(num_arms)      # Times arm was selected
-        self.arm_rewards = np.zeros(num_arms)     # Total rewards for each arm
+        self.arm_rewards = np.zeros(num_arms)     # Total clinical outcome rewards for each arm
         self.arm_successes = np.zeros(num_arms)   # Number of successful outcomes
         
         # Overall tracking
         self.cumulative_reward = 0
         self.iteration = 0
         self.reward_history = []
+        self.selection_history = []               # Track which arm was pulled for Q2
+        self.step_reward_history = []             # Track per-step utility for Q3
         
     def reset(self):
         """Reset all tracking statistics."""
@@ -188,6 +192,8 @@ class BanditStrategy:
         self.cumulative_reward = 0
         self.iteration = 0
         self.reward_history = []
+        self.selection_history = []
+        self.step_reward_history = []
     
     def select_arm(self) -> int:
         """
@@ -199,22 +205,26 @@ class BanditStrategy:
         """
         raise NotImplementedError
     
-    def update(self, arm_idx: int, reward: float):
+    def update(self, arm_idx: int, clinical_outcome: int, utility_score: float):
         """
         Update statistics after receiving reward.
         
         Args:
             arm_idx (int): Index of selected arm
-            reward (float): Reward received
+            clinical_outcome (int): Binary clinical outcome used to evaluate true medicine efficacy
+            utility_score (float): Final utility score for cumulative reward tracking
         """
         self.arm_counts[arm_idx] += 1
-        self.arm_rewards[arm_idx] += reward
-        self.cumulative_reward += reward
+        self.arm_rewards[arm_idx] += clinical_outcome   # Update arm estimates with clinical outcome
+        self.cumulative_reward += utility_score         # Track utility score for total reward
+        
         self.reward_history.append(self.cumulative_reward)
+        self.step_reward_history.append(utility_score)
+        self.selection_history.append(arm_idx)
         self.iteration += 1
         
         # Track successes (outcome = 1)
-        if reward > 0:
+        if clinical_outcome > 0:
             self.arm_successes[arm_idx] += 1
     
     def get_arm_average_reward(self, arm_idx: int) -> float:
@@ -325,7 +335,7 @@ class UCB1Strategy(BanditStrategy):
     - Balances exploration and exploitation automatically
     
     UCB1 Formula:
-    Q(a) = (average_reward_a) + sqrt(ln(N) / N_a)
+    Q(a) = (average_reward_a) + sqrt(2 * ln(N) / N_a)
     
     Where:
     - Q(a): Upper confidence bound for arm a
@@ -351,8 +361,8 @@ class UCB1Strategy(BanditStrategy):
         
         for i in range(self.num_arms):
             avg_reward = self.get_arm_average_reward(i)
-            # Confidence bonus decreases as arm is explored more
-            exploration_bonus = np.sqrt(np.log(total_selections) / self.arm_counts[i])
+            # Fixed: Confidence bonus decreases as arm is explored more, with mathematical factor 2 included
+            exploration_bonus = np.sqrt((2 * np.log(total_selections)) / self.arm_counts[i])
             ucb_values[i] = avg_reward + exploration_bonus
         
         return np.argmax(ucb_values)
@@ -392,6 +402,10 @@ class MABSimulation:
         print(f"Running Strategy: {strategy_name}")
         print(f"{'='*80}")
         
+        # Reset seeds per strategy so every algorithm faces the same sequence of patients
+        random.seed(self.env.group_id)
+        np.random.seed(self.env.group_id)
+        
         # Create copy of dataset for this strategy
         dataset = self.env.dataset.copy()
         strategy.reset()
@@ -415,8 +429,8 @@ class MABSimulation:
             dataset.loc[patient_id, 'clinical_outcome'] = clinical_outcome
             dataset.loc[patient_id, 'utility_score'] = utility_score
             
-            # Update strategy statistics
-            strategy.update(medicine_idx, utility_score)
+            # Update strategy statistics passing both metrics
+            strategy.update(medicine_idx, clinical_outcome, utility_score)
         
         # Print summary statistics
         self._print_strategy_summary(strategy, strategy_name, dataset)
@@ -437,8 +451,8 @@ class MABSimulation:
         print(f"Total Patients Treated: {strategy.iteration}")
         print(f"Average Reward per Patient: {strategy.cumulative_reward / strategy.iteration:.4f}")
         
-        print(f"\n{'Medicine':<12} {'Times Used':<15} {'Successes':<15} {'Avg Reward':<15}")
-        print("-" * 60)
+        print(f"\n{'Medicine':<12} {'Times Used':<15} {'Successes':<15} {'Avg Outcome Est':<15}")
+        print("-" * 65)
         
         for i in range(self.env.num_medicines):
             times_used = int(strategy.arm_counts[i])
@@ -559,27 +573,26 @@ def main():
     
     # Q2: Fastest convergence (earliest identification of best medicine)
     print(f"\n2. FASTEST CONVERGENCE (Earliest Best Medicine Identification):")
-    best_medicine_idx = np.argmax(env.success_probabilities)
     for name, strat in strategies.items():
-        # Find when strategy started majority prescribing best medicine
-        medicine_selections = []
-        cumulative_counts = np.zeros(env.num_medicines)
-        
-        for i in range(100, 1001, 100):  # Check at 100, 200, ..., 1000
-            patience_idx = i - 1
-            most_prescribed = np.argmax(strat.arm_counts)
-            print(f"   {name}: By iteration {i}, most prescribed = Medicine {most_prescribed}")
+        print(f"   {name}:")
+        for i in range(100, 1001, 100):
+            # Look only at the arms selected UP TO iteration i
+            history_slice = strat.selection_history[:i]
+            # Count occurrences of each arm in this slice
+            counts = np.bincount(history_slice, minlength=env.num_medicines)
+            most_prescribed = np.argmax(counts)
+            print(f"      By iteration {i}, most prescribed = Medicine {most_prescribed}")
     
     # Q3: Most stable performance (least fluctuations)
     print(f"\n3. STABILITY ANALYSIS (Least Fluctuations):")
     for name, strat in strategies.items():
-        # Calculate moving average differences
-        rewards = np.array(strat.reward_history)
-        # Calculate variance of rewards in batches
+        # Use incremental per-step rewards to determine actual step-to-step variance
+        step_rewards = np.array(strat.step_reward_history)
+        
         batch_size = 100
         batch_avgs = []
         for i in range(0, 1000, batch_size):
-            batch = rewards[i:i+batch_size]
+            batch = step_rewards[i:i+batch_size]
             if len(batch) > 0:
                 batch_avgs.append(np.mean(batch))
         
